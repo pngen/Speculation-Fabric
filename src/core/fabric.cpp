@@ -11,6 +11,8 @@
 #include <mutex>
 #include <sstream>
 
+#include "speculation_fabric/core/persistence.hpp"
+
 namespace speculation_fabric {
 
 namespace {
@@ -28,6 +30,42 @@ std::string json_escape(const std::string& in) {
     }
     return out;
 }
+
+// Ended requests and finished proposals that stay readable.
+constexpr std::size_t kMaxEndedRequests = 10000;
+constexpr std::size_t kMaxProposalHistory = 1024;
+// While the acceptance economics refuse speculation, one cycle in this many
+// runs anyway: without new results the ratio could never recover.
+constexpr std::uint32_t kEconomicProbeInterval = 8;
+
+// The tighter of two limits; zero means no limit.
+template <class T>
+T tighter(T a, T b) {
+    return a == 0 ? b : (b == 0 ? a : std::min(a, b));
+}
+
+// The limits of one request: the engine's policy, tightened by the request's.
+ProposalPolicy effective_policy(ProposalPolicy p, const ProposalPolicy& r) {
+    p.max_depth = std::min(p.max_depth, r.max_depth);
+    p.max_branches = std::min(p.max_branches, r.max_branches);
+    p.latency_class = std::min(p.latency_class, r.latency_class);
+    p.speculating_enabled = p.speculating_enabled && r.speculating_enabled;
+    p.max_concurrent_proposals_per_sequence = tighter(p.max_concurrent_proposals_per_sequence,
+                                                      r.max_concurrent_proposals_per_sequence);
+    p.max_outstanding_speculative_work =
+        tighter(p.max_outstanding_speculative_work, r.max_outstanding_speculative_work);
+    p.max_proposer_compute_budget =
+        tighter(p.max_proposer_compute_budget, r.max_proposer_compute_budget);
+    p.max_proposer_memory_budget =
+        tighter(p.max_proposer_memory_budget, r.max_proposer_memory_budget);
+    p.tenant_max_speculative_budget_ns =
+        tighter(p.tenant_max_speculative_budget_ns, r.tenant_max_speculative_budget_ns);
+    p.tenant_max_concurrent_branches =
+        tighter(p.tenant_max_concurrent_branches, r.tenant_max_concurrent_branches);
+    p.min_economic_acceptance_ratio =
+        std::max(p.min_economic_acceptance_ratio, r.min_economic_acceptance_ratio);
+    return p;
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -39,30 +77,35 @@ ProposalPlan SpeculationScheduler::plan_proposal(const SpeculationRequest& req,
                                                  std::uint32_t available_memory_headroom,
                                                  double verifier_saturation,
                                                  ProposalRationale& rationale) const {
+    const ProposalPolicy policy = effective_policy(policy_, req.policy);
     ProposalPlan plan;
     plan.request = req.id;
     plan.sequence = req.sequence;
     plan.attempt = AttemptId{};
-    plan.depth = policy_.max_depth;
-    if (policy_.latency_class == LatencyClass::Interactive) {
-        plan.depth = std::min(2u, policy_.max_depth);
+    plan.depth = policy.max_depth;
+    if (policy.latency_class == LatencyClass::Interactive) {
+        plan.depth = std::min(2u, policy.max_depth);
     }
     if (available_depth_headroom != 0) {
         plan.depth = std::min(plan.depth, available_depth_headroom);
     }
-    if (policy_.adaptive_depth_enabled) {
-        plan.depth = adaptive_.choose_depth(policy_, available_memory_headroom,
-                                            verifier_saturation);
+    if (policy.adaptive_depth_enabled) {
+        plan.depth = std::min(plan.depth,
+                              adaptive_.choose_depth(policy, available_memory_headroom,
+                                                     verifier_saturation));
     }
     plan.depth = std::max(1u, plan.depth);
-    plan.branch_count = std::max(1u, policy_.max_branches);
+    plan.branch_count = std::max(1u, policy.max_branches);
+    if (policy.tenant_max_concurrent_branches != 0) {
+        plan.branch_count = std::min(plan.branch_count, policy.tenant_max_concurrent_branches);
+    }
     plan.proposer = req.draft_model;
     plan.dispatch = DispatchId{req.id.get() * 0x100000001B3ULL ^
                                auth_generation.get() * 0x9E3779B97F4A7C15ULL};
     rationale.depth = plan.depth;
     rationale.branch_count = plan.branch_count;
     rationale.depth_reason =
-        policy_.adaptive_depth_enabled
+        policy.adaptive_depth_enabled
             ? std::string("adaptive depth ") + std::to_string(plan.depth) +
                   " from acceptance history"
             : std::string("fixed policy depth ") + std::to_string(plan.depth);
@@ -78,26 +121,32 @@ BackpressureDecision SpeculationScheduler::check_backpressure(
     const SpeculationRequest& req, std::uint32_t active_branches,
     std::uint32_t outstanding_speculative, std::uint64_t memory_headroom,
     double acceptance_ratio) const {
-    if (!policy_.speculating_enabled) {
+    const ProposalPolicy policy = effective_policy(policy_, req.policy);
+    if (!policy.speculating_enabled) {
         return BackpressureDecision::deny(BackpressureReason::None,
                                           "speculation disabled by policy");
     }
-    if (outstanding_speculative >= policy_.max_outstanding_speculative_work &&
-        policy_.max_outstanding_speculative_work != 0) {
+    const std::uint32_t max_outstanding =
+        tighter(policy.max_outstanding_speculative_work,
+                policy.max_concurrent_proposals_per_sequence);
+    if (max_outstanding != 0 && outstanding_speculative >= max_outstanding) {
         return BackpressureDecision::deny(BackpressureReason::OutstandingLimit,
                                           "outstanding speculative work limit");
+    }
+    if (policy.tenant_max_concurrent_branches != 0 &&
+        active_branches >= policy.tenant_max_concurrent_branches) {
+        return BackpressureDecision::deny(BackpressureReason::BranchLimit,
+                                          "tenant branch limit");
     }
     if (memory_headroom == 0) {
         return BackpressureDecision::deny(BackpressureReason::MemoryHeadroom,
                                           "no memory headroom");
     }
-    if (policy_.min_economic_acceptance_ratio > 0.0 &&
-        acceptance_ratio < policy_.min_economic_acceptance_ratio) {
+    if (policy.min_economic_acceptance_ratio > 0.0 &&
+        acceptance_ratio < policy.min_economic_acceptance_ratio) {
         return BackpressureDecision::deny(BackpressureReason::EconomicsBelowThreshold,
                                           "acceptance economics below threshold");
     }
-    (void)req;
-    (void)active_branches;
     return BackpressureDecision::allow();
 }
 
@@ -127,12 +176,26 @@ struct SpeculationFabric::Impl {
         SpeculativeStateMachine cycle;
         bool cancelled{false};
         bool terminal{false};
-        std::uint32_t completed_cycles{0};
+        std::uint64_t started_cycles{0};
+        std::uint64_t next_proposal{0};
+        std::uint32_t in_flight{0};        // cycles between dispatch and outcome
         std::uint32_t retry_count{0};
         std::deque<Event> events;
     };
 
+    struct TenantUse {
+        std::uint32_t branches{0};         // in flight
+        std::uint64_t work_ns{0};          // measured, kept while a budget applies
+    };
+
     std::map<RequestId, RequestState> requests;
+    std::map<TenantId, TenantUse> tenants;
+    std::deque<RequestId> ended;           // oldest first
+    std::map<RequestId, PersistedRequest> recovered;   // read, not submitted yet
+    std::uint64_t next_dispatch{0};
+    std::uint64_t next_reservation{0};
+    std::uint32_t economic_refusals{0};
+    std::mutex save_order;
     Stats stats;
     std::deque<Event> global_events;
     // Monotonic source of event identities. The bounded history drops old
@@ -169,7 +232,7 @@ struct SpeculationFabric::Impl {
             return Result<void>::err(ErrorCode::completion_after_cancellation,
                                      "request was cancelled");
         }
-        if (!epoch.is_null() && epoch.get() < rs.epoch.get()) {
+        if (epoch != rs.epoch) {
             ++stats.stale_rejections_by_epoch;
             return Result<void>::err(ErrorCode::stale_epoch, "message epoch is stale");
         }
@@ -196,13 +259,88 @@ struct SpeculationFabric::Impl {
         return Result<void>::ok();
     }
 
-    std::uint32_t active_reservation_bytes(const RequestState& rs) const {
-        std::uint32_t total = 0;
+    std::uint64_t active_reservation_bytes(const RequestState& rs) const {
+        std::uint64_t total = 0;
         for (const auto& r : rs.reservations) {
-            if (r.is_active()) total += static_cast<std::uint32_t>(r.bytes);
+            if (r.is_active()) total += r.bytes;
         }
         return total;
     }
+
+    // Remembers an ended request for a while; the oldest one is forgotten.
+    void end_request(RequestId id) {
+        ended.push_back(id);
+        if (ended.size() > kMaxEndedRequests) {
+            requests.erase(ended.front());
+            ended.pop_front();
+        }
+    }
+
+    // The accounting of one dispatched cycle: its reservation, its branches and
+    // its place among the work in flight. The destructor ends it on every path,
+    // an exception from an executor included.
+    struct Flight {
+        Impl& impl;
+        RequestId request;
+        TenantId tenant{};
+        std::uint32_t branches{0};
+        ReservationId reservation{};
+        bool started{false};
+
+        Flight(Impl& i, RequestId id) : impl(i), request(id) {}
+        Flight(const Flight&) = delete;
+        Flight& operator=(const Flight&) = delete;
+
+        // With the lock held.
+        void start(RequestState& rs, std::uint32_t branch_count) {
+            tenant = rs.req.tenant;
+            branches = branch_count;
+            reservation = ReservationId{++impl.next_reservation};
+            Reservation r;
+            r.id = reservation;
+            r.state = ReservationState::Reserved;
+            r.purpose = StateOwner::Proposal;
+            r.request = request;
+            rs.reservations.push_back(std::move(r));
+            impl.tenants[tenant].branches += branches;
+            ++rs.in_flight;
+            started = true;
+        }
+        // With the lock held: a proposer returned speculative state.
+        void used(RequestState& rs, std::uint64_t bytes) const {
+            for (auto& r : rs.reservations) {
+                if (r.id != reservation || !r.is_active()) continue;
+                r.state = ReservationState::Used;
+                r.bytes += bytes;
+            }
+        }
+        // With the lock held: true once, when the reservation was still active.
+        bool release(RequestState& rs) const {
+            for (auto& r : rs.reservations) {
+                if (r.id != reservation || !r.is_active()) continue;
+                r.state = ReservationState::Released;
+                return true;
+            }
+            return false;
+        }
+        ~Flight() {
+            if (!started) return;
+            std::lock_guard<std::mutex> g(impl.mtx);
+            const auto t = impl.tenants.find(tenant);
+            if (t != impl.tenants.end()) {
+                t->second.branches -= branches;
+                if (t->second.branches == 0 && t->second.work_ns == 0) impl.tenants.erase(t);
+            }
+            const auto it = impl.requests.find(request);
+            if (it == impl.requests.end()) return;
+            RequestState& rs = it->second;
+            std::erase_if(rs.reservations,
+                          [&](const Reservation& r) { return r.id == reservation; });
+            if (--rs.in_flight == 0 && !rs.terminal && !rs.cancelled) {
+                rs.cycle = SpeculativeStateMachine(SpeculativePhase::Ready);
+            }
+        }
+    };
 };
 
 SpeculationFabric::SpeculationFabric(Config cfg)
@@ -221,6 +359,15 @@ Result<void> SpeculationFabric::submit(const SpeculationRequest& req) {
         return Result<void>::err(ErrorCode::already_exists,
                                  "request id already registered");
     }
+    const auto saved = impl_->recovered.find(req.id);
+    if (saved != impl_->recovered.end()) {
+        const auto& tokens = saved->second.committed;
+        if (saved->second.sequence != req.sequence || req.prefix.size() > tokens.size() ||
+            !std::equal(req.prefix.begin(), req.prefix.end(), tokens.begin())) {
+            return Result<void>::err(ErrorCode::invalid_request,
+                                     "request does not match its recovered state");
+        }
+    }
     auto& rs = impl_->requests[req.id];
     rs.req = req;
     rs.attempt = AttemptId{1};
@@ -232,8 +379,16 @@ Result<void> SpeculationFabric::submit(const SpeculationRequest& req) {
     rs.committed = req.prefix;
     rs.terminal = false;
     rs.cancelled = false;
-    rs.completed_cycles = 0;
     rs.cycle = SpeculativeStateMachine(SpeculativePhase::Ready);
+    if (saved != impl_->recovered.end()) {
+        // Work of the attempt before the restart is stale.
+        rs.attempt = AttemptId{saved->second.attempt.get() + 1};
+        rs.auth_gen = saved->second.auth_gen;
+        rs.auth_state = saved->second.auth_state;
+        rs.auth_state_gen = rs.auth_state.generation;
+        rs.committed = std::move(saved->second.committed);
+        impl_->recovered.erase(saved);
+    }
     ++impl_->stats.requests_eligible_for_speculation;
     impl_->push_event(req.id, "request.submit", "request admitted", "{}");
     return Result<void>::ok();
@@ -252,14 +407,14 @@ Result<void> SpeculationFabric::cancel(RequestId id, std::string why) {
     if (rs.terminal) {
         return Result<void>::err(ErrorCode::already_terminal, "request already terminal");
     }
-    const auto r = rs.cycle.apply(SpeculationEvent::Cancel);
-    (void)r;
+    rs.cycle = SpeculativeStateMachine(SpeculativePhase::Cancelled);
     // Release all active reservations and retire all active branches.
     for (auto& res : rs.reservations) res.state = ReservationState::Released;
     for (auto& b : rs.branches) b.retired = true;
     rs.cancelled = true;
     ++impl_->stats.cancel_count;
     impl_->push_event(id, "request.cancel", std::move(why), "{}");
+    impl_->end_request(id);
     return Result<void>::ok();
 }
 
@@ -269,10 +424,71 @@ Result<void> SpeculationFabric::complete(RequestId id) {
     if (it == impl_->requests.end()) {
         return Result<void>::err(ErrorCode::not_found, "unknown request");
     }
+    const bool ended = it->second.terminal || it->second.cancelled;
     it->second.terminal = true;
-    const auto r = it->second.cycle.apply(SpeculationEvent::EnterTerminal);
-    (void)r;
+    it->second.cycle = SpeculativeStateMachine(SpeculativePhase::Terminal);
     impl_->push_event(id, "request.complete", "request terminal", "{}");
+    if (!ended) impl_->end_request(id);
+    return Result<void>::ok();
+}
+
+CoordinatorEpoch SpeculationFabric::epoch() const noexcept {
+    std::lock_guard<std::mutex> g(impl_->mtx);
+    return cfg_.epoch;
+}
+
+void SpeculationFabric::roll_epoch() noexcept {
+    std::lock_guard<std::mutex> g(impl_->mtx);
+    cfg_.epoch = CoordinatorEpoch{cfg_.epoch.get() + 1};
+    for (auto& kv : impl_->requests) kv.second.epoch = cfg_.epoch;
+}
+
+Result<void> SpeculationFabric::save() {
+    if (!cfg_.persistence) {
+        return Result<void>::err(ErrorCode::invalid_state, "no persistence configured");
+    }
+    std::lock_guard<std::mutex> order(impl_->save_order);
+    StateArchive archive;
+    {
+        std::lock_guard<std::mutex> g(impl_->mtx);
+        archive.epoch = cfg_.epoch;
+        for (const auto& kv : impl_->requests) {
+            const auto& rs = kv.second;
+            if (rs.terminal || rs.cancelled) continue;
+            archive.requests.push_back(PersistedRequest{kv.first, rs.req.sequence, rs.attempt,
+                                                        rs.epoch, rs.auth_gen, rs.auth_state,
+                                                        rs.committed});
+        }
+        // Recovered requests that were not submitted again are still saved.
+        for (const auto& kv : impl_->recovered) archive.requests.push_back(kv.second);
+    }
+    const auto blob = serialize_archive(archive);
+    if (blob.is_error()) return Result<void>::err(blob.error_code(), blob.error().message);
+    return cfg_.persistence->save(std::string(blob.value().begin(), blob.value().end()));
+}
+
+Result<void> SpeculationFabric::recover() {
+    if (!cfg_.persistence) {
+        return Result<void>::err(ErrorCode::invalid_state, "no persistence configured");
+    }
+    const auto blob = cfg_.persistence->load();
+    if (blob.is_error()) return Result<void>::err(blob.error_code(), blob.error().message);
+    auto archive = deserialize_archive(
+        std::vector<std::uint8_t>(blob.value().begin(), blob.value().end()));
+    if (archive.is_error()) return Result<void>::err(archive.error_code(), archive.error().message);
+    std::map<RequestId, PersistedRequest> recovered;
+    for (auto& r : archive.value().requests) {
+        const RequestId id = r.id;
+        if (!recovered.emplace(id, std::move(r)).second) {
+            return Result<void>::err(ErrorCode::corrupt, "request saved twice");
+        }
+    }
+    std::lock_guard<std::mutex> g(impl_->mtx);
+    if (!impl_->requests.empty()) {
+        return Result<void>::err(ErrorCode::invalid_state, "recover before the first submit");
+    }
+    impl_->recovered = std::move(recovered);
+    cfg_.epoch = CoordinatorEpoch{std::max(cfg_.epoch.get(), archive.value().epoch.get()) + 1};
     return Result<void>::ok();
 }
 
@@ -313,6 +529,7 @@ Stats SpeculationFabric::stats() const {
     s.speculative_reservations_current = 0;
     s.slots_outstanding = 0;
     for (const auto& kv : impl_->requests) {
+        s.slots_outstanding += kv.second.in_flight;
         for (const auto& r : kv.second.reservations) {
             if (r.is_active()) ++s.speculative_reservations_current;
         }
@@ -325,9 +542,11 @@ Snapshot SpeculationFabric::snapshot() const {
     Snapshot s;
     s.monotonic_ns = cfg_.clock->monotonic_ns();
     s.epoch = cfg_.epoch;
-    s.active_requests = impl_->requests.size();
     for (const auto& kv : impl_->requests) {
-        s.active_branches += kv.second.branches.size();
+        if (!kv.second.terminal && !kv.second.cancelled) ++s.active_requests;
+        for (const auto& b : kv.second.branches) {
+            if (b.is_active()) ++s.active_branches;
+        }
         s.active_proposals += kv.second.proposals.size();
         for (const auto& r : kv.second.reservations) {
             if (r.is_active()) ++s.active_reservations;
@@ -451,6 +670,15 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
     CoordinatorEpoch cycle_epoch;
     AttemptId cycle_attempt;
     AuthGeneration cycle_base;
+    StateRef base_state;
+    StateGeneration base_state_gen;
+    SequenceId sequence;
+    CycleId cycle_id;
+    ModelIdentity draft_model;
+    ModelIdentity target_model;
+    std::uint64_t first_proposal = 0;
+    ProposalPolicy limits;
+    Impl::Flight flight(*impl_, id);
 
     // Phase 1: validate + prepare under the lock.
     {
@@ -476,9 +704,6 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
             impl_->push_event(id, "cycle.expired", "deadline passed", "{}");
             return Result<CycleOutcome>::ok(o);
         }
-        if (is_terminal_phase(rs.cycle.phase())) {
-            rs.cycle = SpeculativeStateMachine(SpeculativePhase::Ready);
-        }
         ModelPairCompatibilityKey key{rs.req.draft_model, rs.req.target_model, 1};
         ModelPairCompatibilityDecision compat = evaluate_compatibility(key);
         if (!compat.compatible) {
@@ -490,21 +715,27 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
             impl_->push_event(id, "cycle.incompatible", o.summary, "{}");
             return Result<CycleOutcome>::ok(o);
         }
+        limits = effective_policy(impl_->scheduler->policy(), rs.req.policy);
+        const auto tenant = impl_->tenants.find(rs.req.tenant);
+        const Impl::TenantUse use =
+            tenant == impl_->tenants.end() ? Impl::TenantUse{} : tenant->second;
         // Outstanding speculative work is work that has not been resolved yet.
         // Finalized proposals are history: counting them would stop a request
         // from ever speculating again once it had completed enough cycles.
-        std::uint32_t outstanding = 0;
-        for (const auto& p : rs.proposals) {
-            if (!p.finalized) ++outstanding;
+        auto bp = impl_->scheduler->check_backpressure(
+            rs.req, use.branches, rs.in_flight, 1,
+            impl_->stats.tokens_proposed == 0 ? 1.0
+                                              : impl_->scheduler->adaptive().average_ratio());
+        if (bp.reason == BackpressureReason::EconomicsBelowThreshold &&
+            ++impl_->economic_refusals >= kEconomicProbeInterval) {
+            impl_->economic_refusals = 0;
+            bp = BackpressureDecision::allow();
         }
-        const auto bp = impl_->scheduler->check_backpressure(
-            rs.req, static_cast<std::uint32_t>(rs.branches.size()),
-            outstanding,
-            impl_->active_reservation_bytes(rs) ? 0 : 1,
-            impl_->stats.tokens_proposed == 0
-                ? 1.0
-                : static_cast<double>(impl_->stats.tokens_accepted) /
-                      static_cast<double>(impl_->stats.tokens_proposed));
+        if (!bp.blocked && limits.tenant_max_speculative_budget_ns != 0 &&
+            use.work_ns >= limits.tenant_max_speculative_budget_ns) {
+            bp = BackpressureDecision::deny(BackpressureReason::TenantBudget,
+                                            "tenant speculative budget spent");
+        }
         if (bp.blocked) {
             ++impl_->stats.speculation_bypasses;
             auto o = CycleOutcome::make(CycleOutcomeKind::ProposalNonRetryableFailure);
@@ -517,6 +748,10 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
                                                rationale);
         depth = std::max(1u, plan.depth);
         branch_count = std::max(1u, plan.branch_count);
+        if (limits.tenant_max_concurrent_branches != 0) {
+            branch_count = std::min(branch_count,
+                                    limits.tenant_max_concurrent_branches - use.branches);
+        }
         proposer = impl_->cfg.proposer;
         verifier = impl_->cfg.verifier;
         if (!proposer || !verifier) {
@@ -528,6 +763,17 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
         cycle_epoch = rs.epoch;
         cycle_attempt = rs.attempt;
         cycle_base = rs.auth_gen;
+        base_state = rs.auth_state;
+        base_state_gen = rs.auth_state_gen;
+        sequence = rs.req.sequence;
+        draft_model = rs.req.draft_model;
+        target_model = rs.req.target_model;
+        cycle_id = CycleId{++rs.started_cycles};
+        first_proposal = rs.next_proposal + 1;
+        rs.next_proposal += branch_count;
+        // Every cycle has its own dispatch authority, also on the same base.
+        plan.dispatch = DispatchId{++impl_->next_dispatch};
+        flight.start(rs, branch_count);
 
         (void)rs.cycle.apply(SpeculationEvent::PlanProposal);
         (void)rs.cycle.apply(SpeculationEvent::ReserveProposal);
@@ -537,32 +783,30 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
     struct BranchResult {
         ProposalResult pr;
         BranchId branch;
-        ModelIdentity proposer_model;
+        ProposalProvenance provenance;
     };
     std::vector<BranchResult> proposed;
     for (std::uint32_t b = 0; b < branch_count; ++b) {
         ProposalInput pin;
-        {
-            std::lock_guard<std::mutex> g(impl_->mtx);
-            auto& rs = impl_->requests[id];
-            pin.base_state = rs.auth_state;
-            pin.base_generation = rs.auth_gen;
-            pin.depth = depth;
-            pin.branch_index = b;
-            pin.branch_count = branch_count;
-            pin.deterministic_seed = rs.req.id.get() ^ (rs.attempt.get() * 0x100000001B3ULL);
-            pin.provenance.epoch = rs.epoch;
-            pin.provenance.request = id;
-            pin.provenance.sequence = rs.req.sequence;
-            pin.provenance.attempt = rs.attempt;
-            pin.provenance.branch = BranchId{b + 1};
-            pin.provenance.cycle = CycleId{rs.completed_cycles + 1};
-            pin.provenance.proposer_worker = WorkerId{};
-            pin.provenance.proposer_boot = WorkerBootId{};
-            pin.provenance.proposer_model = rs.req.draft_model;
-            pin.provenance.base_generation = rs.auth_gen;
-            pin.provenance.dispatch = plan.dispatch;
-        }
+        pin.base_state = base_state;
+        pin.base_generation = cycle_base;
+        pin.depth = depth;
+        pin.branch_index = b;
+        pin.branch_count = branch_count;
+        pin.deterministic_seed = id.get() ^ (cycle_attempt.get() * 0x100000001B3ULL);
+        pin.compute_budget = limits.max_proposer_compute_budget;
+        pin.memory_budget = limits.max_proposer_memory_budget;
+        pin.provenance.epoch = cycle_epoch;
+        pin.provenance.request = id;
+        pin.provenance.sequence = sequence;
+        pin.provenance.attempt = cycle_attempt;
+        pin.provenance.branch = BranchId{b + 1};
+        pin.provenance.cycle = cycle_id;
+        pin.provenance.proposer_worker = WorkerId{};
+        pin.provenance.proposer_boot = WorkerBootId{};
+        pin.provenance.proposer_model = draft_model;
+        pin.provenance.base_generation = cycle_base;
+        pin.provenance.dispatch = plan.dispatch;
         auto pr = proposer->propose(pin);
         if (pr.is_error()) {
             return Result<CycleOutcome>::err(pr.error_code(), pr.error().message);
@@ -571,6 +815,14 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
         // that is empty or deeper than the dispatched depth is invalid. Neither
         // is ever verified or committed.
         const ProposalResult& produced = pr.value();
+        {
+            std::lock_guard<std::mutex> g(impl_->mtx);
+            if (limits.tenant_max_speculative_budget_ns != 0) {
+                impl_->tenants[flight.tenant].work_ns += produced.execution_measured_ns;
+            }
+            const auto it = impl_->requests.find(id);
+            if (it != impl_->requests.end()) flight.used(it->second, produced.memory_held);
+        }
         if (!produced.success() || !produced.candidate) {
             auto o = CycleOutcome::make(produced.retryable()
                                             ? CycleOutcomeKind::ProposalRetryableFailure
@@ -589,36 +841,38 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
             o.depth = depth;
             return Result<CycleOutcome>::ok(o);
         }
-        proposed.push_back(BranchResult{pr.value(), BranchId{b + 1}, pin.provenance.proposer_model});
+        proposed.push_back(BranchResult{pr.value(), BranchId{b + 1}, pin.provenance});
     }
 
     std::vector<AcceptanceResult> accepted;
     for (const auto& br : proposed) {
         VerificationInput vin;
-        {
-            std::lock_guard<std::mutex> g(impl_->mtx);
-            auto& rs = impl_->requests[id];
-            vin.request = id;
-            vin.sequence = rs.req.sequence;
-            vin.attempt = rs.attempt;
-            vin.branch = br.branch;
-            vin.candidate = *br.pr.candidate;
-            vin.candidate_identity.tokenizer = rs.req.draft_model.tokenizer.id;
-            vin.candidate_identity.vocab_size = 4096;
-            vin.proposer = br.proposer_model;
-            vin.verifier = rs.req.target_model;
-            vin.compatibility.proposer = br.proposer_model;
-            vin.compatibility.verifier = rs.req.target_model;
-            vin.compatibility.protocol_version = 1;
-            vin.authoritative_state = rs.auth_state;
-            vin.authoritative_generation = rs.auth_gen;
-            vin.authoritative_state_generation = rs.auth_state_gen;
-            vin.dispatch = plan.dispatch;
-            vin.epoch = rs.epoch;
-        }
+        vin.request = id;
+        vin.sequence = sequence;
+        vin.attempt = cycle_attempt;
+        vin.branch = br.branch;
+        vin.proposal = ProposalId{first_proposal + br.branch.get() - 1};
+        vin.proposal_generation = ProposalGeneration{cycle_id.get()};
+        vin.candidate = *br.pr.candidate;
+        vin.candidate_identity.tokenizer = draft_model.tokenizer.id;
+        vin.candidate_identity.vocab_size = draft_model.tokenizer.vocab_size;
+        vin.proposer = draft_model;
+        vin.verifier = target_model;
+        vin.compatibility.proposer = draft_model;
+        vin.compatibility.verifier = target_model;
+        vin.compatibility.protocol_version = 1;
+        vin.authoritative_state = base_state;
+        vin.authoritative_generation = cycle_base;
+        vin.authoritative_state_generation = base_state_gen;
+        vin.dispatch = plan.dispatch;
+        vin.epoch = cycle_epoch;
         auto vr = verifier->verify(vin);
         if (vr.is_error()) {
             return Result<CycleOutcome>::err(vr.error_code(), vr.error().message);
+        }
+        if (limits.tenant_max_speculative_budget_ns != 0) {
+            std::lock_guard<std::mutex> g(impl_->mtx);
+            impl_->tenants[flight.tenant].work_ns += vr.value().execution_measured_ns;
         }
         accepted.push_back(vr.value());
     }
@@ -693,16 +947,12 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
     const std::uint32_t rejected_tokens = candidate_len - accepted_prefix;
 
     Proposal prop;
-    prop.id = ProposalId{static_cast<std::uint64_t>(rs.proposals.size() + 1)};
-    prop.generation = ProposalGeneration{rs.completed_cycles + 1};
-    prop.provenance.epoch = rs.epoch;
-    prop.provenance.request = id;
-    prop.provenance.sequence = rs.req.sequence;
-    prop.provenance.attempt = rs.attempt;
-    prop.provenance.branch = win_branch;
+    prop.id = ProposalId{first_proposal + win_branch.get() - 1};
+    prop.generation = ProposalGeneration{cycle_id.get()};
+    prop.provenance = proposed[winner].provenance;
     prop.candidate = *win_pr.candidate;
     prop.token_identity.tokenizer = rs.req.draft_model.tokenizer.id;
-    prop.token_identity.vocab_size = 4096;
+    prop.token_identity.vocab_size = rs.req.draft_model.tokenizer.vocab_size;
     prop.base_state = rs.auth_state;
     prop.base_state_generation = rs.auth_state_gen;
     prop.speculative_state = win_pr.speculative_state.value_or(StateDescriptor{}).ref;
@@ -721,13 +971,24 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
     // ProposalStarted / VerificationStarted are declared steps of the cycle:
     // without them every later transition (including Commit and Rollback) is
     // undeclared and the cycle never reaches its real final phase.
-    (void)rs.cycle.apply(SpeculationEvent::ProposalStarted);
-    (void)rs.cycle.apply(SpeculationEvent::ProposalFinished);
-    (void)rs.cycle.apply(SpeculationEvent::PlanVerification);
-    (void)rs.cycle.apply(SpeculationEvent::ReserveVerification);
-    (void)rs.cycle.apply(SpeculationEvent::DispatchVerification);
-    (void)rs.cycle.apply(SpeculationEvent::VerificationStarted);
-    (void)rs.cycle.apply(SpeculationEvent::VerificationFinished);
+    // The steps are those of this cycle: another cycle of the request may be in
+    // flight as well.
+    SpeculativeStateMachine cycle(SpeculativePhase::ProposalDispatched);
+    (void)cycle.apply(SpeculationEvent::ProposalStarted);
+    (void)cycle.apply(SpeculationEvent::ProposalFinished);
+    (void)cycle.apply(SpeculationEvent::PlanVerification);
+    (void)cycle.apply(SpeculationEvent::ReserveVerification);
+    (void)cycle.apply(SpeculationEvent::DispatchVerification);
+    (void)cycle.apply(SpeculationEvent::VerificationStarted);
+    (void)cycle.apply(SpeculationEvent::VerificationFinished);
+
+    auto record_proposal = [&] {
+        rs.proposals.push_back(prop);
+        if (rs.proposals.size() > kMaxProposalHistory) {
+            rs.proposals.erase(rs.proposals.begin(),
+                               rs.proposals.begin() + kMaxProposalHistory / 2);
+        }
+    };
 
     auto retire_others = [&](std::size_t keep_index) {
         RollbackResult rb;
@@ -751,7 +1012,7 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
             nb.request = rs.req.id;
             nb.sequence = rs.req.sequence;
             nb.attempt = rs.attempt;
-            nb.cycle = CycleId{rs.completed_cycles + 1};
+            nb.cycle = cycle_id;
             nb.base_generation = cycle_base;
             nb.proposer = rs.req.draft_model;
             nb.retired = loser;
@@ -763,9 +1024,7 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
             if (loser) ++loser_count;
         }
         rb.retired_branches = static_cast<std::uint32_t>(loser_count);
-        for (auto& res : rs.reservations) {
-            if (res.is_active()) { res.state = ReservationState::Released; ++rb.released_reservations; }
-        }
+        if (flight.release(rs)) ++rb.released_reservations;
         return rb;
     };
 
@@ -776,9 +1035,9 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
         rs.auth_gen = AuthGeneration{rs.auth_gen.get() + accepted_prefix};
         rs.auth_state.generation = StateGeneration{rs.auth_state.generation.get() + accepted_prefix};
         rs.auth_state_gen = rs.auth_state.generation;
-        rs.proposals.push_back(prop);
-        (void)rs.cycle.apply(SpeculationEvent::AcceptFull);
-        auto r2 = rs.cycle.apply(SpeculationEvent::Commit);
+        record_proposal();
+        (void)cycle.apply(SpeculationEvent::AcceptFull);
+        auto r2 = cycle.apply(SpeculationEvent::Commit);
         if (r2.has_value()) outcome.phase = r2.value();
         outcome.rollback = retire_others(winner);
         outcome.outcome = CycleOutcomeKind::VerificationSuccessFullAccept;
@@ -800,9 +1059,9 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
         rs.auth_gen = AuthGeneration{rs.auth_gen.get() + accepted_prefix};
         rs.auth_state.generation = StateGeneration{rs.auth_state.generation.get() + accepted_prefix};
         rs.auth_state_gen = rs.auth_state.generation;
-        rs.proposals.push_back(prop);
-        (void)rs.cycle.apply(SpeculationEvent::AcceptPartial);
-        auto r2 = rs.cycle.apply(SpeculationEvent::Commit);
+        record_proposal();
+        (void)cycle.apply(SpeculationEvent::AcceptPartial);
+        auto r2 = cycle.apply(SpeculationEvent::Commit);
         if (r2.has_value()) outcome.phase = r2.value();
         outcome.rollback = retire_others(winner);
         outcome.commit.success = true;
@@ -819,9 +1078,9 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
         ++impl_->stats.partial_accept_count;
         ++impl_->stats.rollback_count;
     } else {
-        rs.proposals.push_back(prop);
-        (void)rs.cycle.apply(SpeculationEvent::RejectAll);
-        auto r2 = rs.cycle.apply(SpeculationEvent::Rollback);
+        record_proposal();
+        (void)cycle.apply(SpeculationEvent::RejectAll);
+        auto r2 = cycle.apply(SpeculationEvent::Rollback);
         if (r2.has_value()) outcome.phase = r2.value();
         outcome.rollback = retire_others(winner);
         outcome.outcome = CycleOutcomeKind::VerificationRejectAll;
@@ -830,9 +1089,6 @@ Result<CycleOutcome> SpeculationFabric::run_cycle(RequestId id) {
         ++impl_->stats.full_reject_count;
         ++impl_->stats.rollback_count;
     }
-
-    rs.cycle = SpeculativeStateMachine(SpeculativePhase::Ready);
-    ++rs.completed_cycles;
 
     impl_->stats.tokens_proposed += candidate_len;
     impl_->stats.tokens_accepted += accepted_prefix;

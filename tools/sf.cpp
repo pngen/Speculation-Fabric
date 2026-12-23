@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Summon Software Labs
 
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 #include "speculation_fabric/core/fabric.hpp"
@@ -30,7 +34,8 @@ static ModelIdentity make_model(TokenizerId tok) {
 }
 
 static SpeculationFabric make_engine(std::uint32_t depth, std::uint32_t branches,
-                                     std::uint32_t aligned) {
+                                     std::uint32_t aligned,
+                                     std::shared_ptr<Persistence> store = nullptr) {
     CpuProposerConfig pc;
     pc.aligned_tokens = aligned;
     auto proposer = std::make_shared<CpuProposerExecutor>(pc);
@@ -38,10 +43,25 @@ static SpeculationFabric make_engine(std::uint32_t depth, std::uint32_t branches
     SpeculationFabric::Config cfg;
     cfg.proposer = proposer;
     cfg.verifier = verifier;
+    cfg.persistence = std::move(store);
     cfg.policy.max_depth = depth;
     cfg.policy.max_branches = branches;
     cfg.policy.adaptive_depth_enabled = false;
     return SpeculationFabric(cfg);
+}
+
+// A request or a cycle that fails ends the command with an error.
+static bool failed(const char* what, ErrorCode code) {
+    std::printf("%s failed: %d\n", what, (int)code);
+    return true;
+}
+static bool submit_fails(SpeculationFabric& f, const SpeculationRequest& r) {
+    const auto s = f.submit(r);
+    return s.is_error() && failed("submit", s.error_code());
+}
+static bool cycle_fails(SpeculationFabric& f, RequestId id) {
+    const auto c = f.run_cycle(id);
+    return c.is_error() && failed("run_cycle", c.error_code());
 }
 
 static int cmd_submit(std::uint32_t depth, std::uint32_t branches, std::uint32_t aligned,
@@ -86,8 +106,8 @@ static int cmd_status(std::uint32_t depth, std::uint32_t branches, std::uint32_t
     r.policy.max_depth = depth;
     r.policy.max_branches = branches;
     r.policy.adaptive_depth_enabled = false;
-    (void)(void)f.submit(r);
-    for (int i = 0; i < 3; ++i) { (void)f.run_cycle(r.id); }
+    if (submit_fails(f, r)) return 1;
+    for (int i = 0; i < 3; ++i) { if (cycle_fails(f, r.id)) return 1; }
     auto snap = f.snapshot();
     auto st = f.stats();
     std::printf("epoch=%llu active_requests=%zu branches=%zu reservations=%zu cycles=%llu tokens_accepted=%llu tokens_proposed=%llu acceptance_ratio=%.3f\n",
@@ -113,8 +133,8 @@ static int cmd_explain(std::uint32_t depth) {
     r.pair_key.protocol_version = 1;
     r.policy.max_depth = depth;
     r.policy.adaptive_depth_enabled = false;
-    (void)(void)f.submit(r);
-    (void)f.run_cycle(r.id);
+    if (submit_fails(f, r)) return 1;
+    if (cycle_fails(f, r.id)) return 1;
     auto ex = f.explain(r.id, "why did this sequence speculate?");
     std::printf("%s\n", ex.answer_text.c_str());
     return 0;
@@ -137,12 +157,11 @@ static int cmd_bench(std::uint32_t depth, std::uint32_t requests) {
         r.pair_key.protocol_version = 1;
         r.policy.max_depth = depth;
         r.policy.adaptive_depth_enabled = false;
-        (void)(void)f.submit(r);
+        if (submit_fails(f, r)) return 1;
         auto c = f.run_cycle(r.id);
-        if (c.has_value()) {
-            committed += c.value().accepted_tokens;
-            ++cycles;
-        }
+        if (c.is_error()) { failed("run_cycle", c.error_code()); return 1; }
+        committed += c.value().accepted_tokens;
+        ++cycles;
     }
     std::printf("bench: depth=%u requests=%llu cycles=%llu accepted=%llu\n", depth,
                 (unsigned long long)requests, (unsigned long long)cycles,
@@ -157,8 +176,8 @@ static int cmd_inspect(std::uint32_t depth, std::uint32_t branches, std::uint32_
     r.draft_model = make_model(TokenizerId{9}); r.target_model = r.draft_model;
     r.pair_key.proposer = r.draft_model; r.pair_key.verifier = r.target_model; r.pair_key.protocol_version = 1;
     r.policy.max_depth = depth; r.policy.max_branches = branches; r.policy.adaptive_depth_enabled = false;
-    (void)f.submit(r);
-    for (int i = 0; i < 2; ++i) (void)f.run_cycle(r.id);
+    if (submit_fails(f, r)) return 1;
+    for (int i = 0; i < 2; ++i) { if (cycle_fails(f, r.id)) return 1; }
     auto pr = f.proposals(r.id); auto br = f.branches(r.id);
     auto ex = f.explain(r.id, "inspect");
     std::printf("inspect request=%llu\n  gen=%s\n  proposals=%zu branches=%zu\n  %s\n",
@@ -173,31 +192,40 @@ static int cmd_cancel(std::uint32_t depth, std::uint32_t branches, std::uint32_t
     r.draft_model = make_model(TokenizerId{9}); r.target_model = r.draft_model;
     r.pair_key.proposer = r.draft_model; r.pair_key.verifier = r.target_model; r.pair_key.protocol_version = 1;
     r.policy.max_depth = depth; r.policy.max_branches = branches; r.policy.adaptive_depth_enabled = false;
-    (void)f.submit(r);
+    if (submit_fails(f, r)) return 1;
     auto c = f.cancel(r.id, "cli cancel");
     auto o = f.run_cycle(r.id);
+    if (o.is_error()) { failed("run_cycle", o.error_code()); return 1; }
     std::printf("cancel %s: outcome=%d\n", c.has_value() ? "ok" : "fail", (int)o.value().outcome);
     return (c.has_value() && o.value().outcome == CycleOutcomeKind::Cancelled) ? 0 : 1;
 }
 
+// Keeps the saved state for the length of the command.
+struct MemoryStore final : Persistence {
+    std::string blob;
+    Result<void> save(const std::string& b) override { blob = b; return Result<void>::ok(); }
+    Result<std::string> load() override { return Result<std::string>::ok(blob); }
+};
+
 static int cmd_recover(std::uint32_t depth) {
-    auto f = make_engine(depth, 1, depth);
+    const auto store = std::make_shared<MemoryStore>();
+    auto f = make_engine(depth, 1, depth, store);
     SpeculationRequest r; r.id = RequestId{1}; r.sequence = SequenceId{2}; r.tenant = TenantId{1};
     r.draft_model = make_model(TokenizerId{9}); r.target_model = r.draft_model;
     r.pair_key.proposer = r.draft_model; r.pair_key.verifier = r.target_model; r.pair_key.protocol_version = 1;
     r.policy.max_depth = depth; r.policy.adaptive_depth_enabled = false;
-    (void)f.submit(r);
-    (void)f.run_cycle(r.id);
-    StateArchive a; a.epoch = CoordinatorEpoch{1};
-    PersistedRequest pr; pr.id = r.id; pr.sequence = r.sequence; pr.attempt = AttemptId{1};
-    pr.epoch = CoordinatorEpoch{1}; pr.auth_gen = AuthGeneration{depth};
-    pr.auth_state.id = StateId{77}; pr.auth_state.generation = StateGeneration{depth};
-    pr.committed.assign(f.authoritative_length(r.id).value(), 1u);
-    a.requests.push_back(pr);
-    auto blob = serialize_archive(a);
-    auto b = deserialize_archive(blob.value());
-    std::printf("recover: ok=%d tokens=%zu\n", (int)b.has_value(), b.value().requests[0].committed.size());
-    return b.has_value() ? 0 : 1;
+    if (submit_fails(f, r)) return 1;
+    if (cycle_fails(f, r.id)) return 1;
+    const std::uint64_t before = f.authoritative_length(r.id).value();
+    const auto saved = f.save();
+    if (saved.is_error()) { failed("save", saved.error_code()); return 1; }
+    auto g = make_engine(depth, 1, depth, store);
+    const auto read = g.recover();
+    if (read.is_error()) { failed("recover", read.error_code()); return 1; }
+    if (submit_fails(g, r)) return 1;
+    const std::uint64_t after = g.authoritative_length(r.id).value();
+    std::printf("recover: ok=%d tokens=%llu\n", (int)(before == after), (unsigned long long)after);
+    return before == after ? 0 : 1;
 }
 
 
@@ -207,8 +235,8 @@ static int cmd_snapshot(std::uint32_t depth) {
     r.draft_model = make_model(TokenizerId{9}); r.target_model = r.draft_model;
     r.pair_key.proposer = r.draft_model; r.pair_key.verifier = r.target_model; r.pair_key.protocol_version = 1;
     r.policy.max_depth = depth; r.policy.adaptive_depth_enabled = false;
-    (void)f.submit(r);
-    (void)f.run_cycle(r.id);
+    if (submit_fails(f, r)) return 1;
+    if (cycle_fails(f, r.id)) return 1;
     auto s = f.snapshot();
     std::printf("snapshot: epoch=%llu active_requests=%zu branches=%zu proposals=%zu reservations=%zu\n",
                 (unsigned long long)s.epoch.get(), s.active_requests, s.active_branches,
@@ -222,8 +250,8 @@ static int cmd_proposals(std::uint32_t depth, std::uint64_t id) {
     r.draft_model = make_model(TokenizerId{9}); r.target_model = r.draft_model;
     r.pair_key.proposer = r.draft_model; r.pair_key.verifier = r.target_model; r.pair_key.protocol_version = 1;
     r.policy.max_depth = depth; r.policy.adaptive_depth_enabled = false;
-    (void)f.submit(r);
-    (void)f.run_cycle(r.id);
+    if (submit_fails(f, r)) return 1;
+    if (cycle_fails(f, r.id)) return 1;
     auto pr = f.proposals(r.id);
     std::printf("proposals: count=%zu\n", pr.value().size());
     for (const auto& p : pr.value()) std::printf("  p%llu depth=%u committed=%d\n",
@@ -237,12 +265,19 @@ static int cmd_branches(std::uint32_t depth, std::uint64_t id) {
     r.draft_model = make_model(TokenizerId{9}); r.target_model = r.draft_model;
     r.pair_key.proposer = r.draft_model; r.pair_key.verifier = r.target_model; r.pair_key.protocol_version = 1;
     r.policy.max_depth = depth; r.policy.max_branches = 2; r.policy.adaptive_depth_enabled = false;
-    (void)f.submit(r);
-    (void)f.run_cycle(r.id);
+    if (submit_fails(f, r)) return 1;
+    if (cycle_fails(f, r.id)) return 1;
     auto br = f.branches(r.id);
     std::printf("branches: count=%zu\n", br.value().size());
     for (const auto& b : br.value()) std::printf("  b%llu retired=%d\n", (unsigned long long)b.id.get(), (int)b.retired);
     return 0;
+}
+
+// A whole number from low to high.
+static bool parse(const char* text, std::uint64_t low, std::uint64_t high, std::uint64_t& out) {
+    const char* end = text + std::strlen(text);
+    const auto [stop, error] = std::from_chars(text, end, out);
+    return error == std::errc{} && stop == end && out >= low && out <= high;
 }
 
 int main(int argc, char** argv) {
@@ -253,15 +288,22 @@ int main(int argc, char** argv) {
         return 0;
     }
     const std::string cmd = argv[1];
-    std::uint32_t depth = 4, branches = 1, aligned = 4;
-    std::uint64_t id = 1;
+    std::uint64_t depth64 = 4, branches64 = 1, aligned64 = 4, id = 1;
+    constexpr std::uint64_t kMaxIds = 0xFFFFFFFF;
     for (int i = 2; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--depth") == 0 && i + 1 < argc) depth = (std::uint32_t)std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--branches") == 0 && i + 1 < argc) branches = (std::uint32_t)std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--aligned") == 0 && i + 1 < argc) aligned = (std::uint32_t)std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--id") == 0 && i + 1 < argc) id = (std::uint64_t)std::strtoull(argv[++i], nullptr, 10);
-        else if (std::strcmp(argv[i], "--requests") == 0 && i + 1 < argc) id = (std::uint64_t)std::strtoull(argv[++i], nullptr, 10);
+        const std::string option = argv[i];
+        const char* value = i + 1 < argc ? argv[++i] : "";
+        const bool ok = option == "--depth"      ? parse(value, 1, 4096, depth64)
+                        : option == "--branches" ? parse(value, 1, 4096, branches64)
+                        : option == "--aligned"  ? parse(value, 0, 4096, aligned64)
+                        : option == "--id"       ? parse(value, 1, UINT64_MAX - 1, id)
+                        : option == "--requests" ? parse(value, 1, kMaxIds, id)
+                                                 : false;
+        if (!ok) { std::printf("bad option: %s %s\n", option.c_str(), value); return 2; }
     }
+    const auto depth = static_cast<std::uint32_t>(depth64);
+    const auto branches = static_cast<std::uint32_t>(branches64);
+    const auto aligned = static_cast<std::uint32_t>(aligned64);
     if (cmd == "submit") return cmd_submit(depth, branches, aligned, id);
     if (cmd == "status") return cmd_status(depth, branches, aligned);
     if (cmd == "explain") return cmd_explain(depth);

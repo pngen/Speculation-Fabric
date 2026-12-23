@@ -38,7 +38,8 @@ static bool file_exists(const std::string& p) {
 int main(int argc, char** argv) {
     if (argc < 4) { std::printf("usage: %s <host> <port> <tempdir>\n", argv[0]); return 1; }
     const std::string host = argv[1];
-    const std::uint16_t port = (std::uint16_t)std::atoi(argv[2]);
+    std::uint16_t port = 0;
+    if (!sfsock::parse_port(argv[2], port)) { std::printf("driver: bad port %s\n", argv[2]); return 1; }
     const std::string tmp = argv[3];
     sfsock::init();
     std::string err;
@@ -54,7 +55,7 @@ int main(int argc, char** argv) {
         d::Message s; s.type = d::Msg::SubmitRequest; s.u64_fields = {reqid};
         s.u32_fields = {depth, branches, aligned}; sendm(fd, s);
         d::Message r; recvm(fd, r);
-        return r.type == d::Msg::Commit ? r.u64_fields[2] : 0xFFFFFFFFFFFFFFFFull;
+        return r.type == d::Msg::Commit && r.u64_fields.size() > 2 ? r.u64_fields[2] : 0xFFFFFFFFFFFFFFFFull;
     };
 
     const std::uint64_t a = submit(42, 5, 1, 5);
@@ -125,8 +126,9 @@ int main(int argc, char** argv) {
         d::Message m; m.type = d::Msg::SubmitRequest; m.u64_fields = {46};
         m.u32_fields = {5, 1, 5}; sendm(fd, m);
         d::Message r; recvm(fd, r);
-        expect(r.type == d::Msg::Commit && r.u64_fields[2] == 5,
-               "fresh submit commits 5", "committed=" + std::to_string(r.u64_fields[2]));
+        const bool commit = r.type == d::Msg::Commit && r.u64_fields.size() > 2;
+        expect(commit && r.u64_fields[2] == 5, "fresh submit commits 5",
+               commit ? "committed=" + std::to_string(r.u64_fields[2]) : "reply=" + r.body);
     }
     {
         d::Message m; m.type = d::Msg::Info; m.body = "status"; sendm(fd, m);

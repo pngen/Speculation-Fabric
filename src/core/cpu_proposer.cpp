@@ -70,6 +70,12 @@ Result<ProposalResult> CpuProposerExecutor::propose(const ProposalInput& input) 
         result.detail = "proposal would exceed compute budget";
         return Result<ProposalResult>::ok(result);
     }
+    if (input.memory_budget != 0 && input.depth * 64ULL > input.memory_budget) {
+        result.outcome = ProposalOutcome::RetryableFailure;
+        result.error = ErrorCode::budget_exceeded;
+        result.detail = "proposal would exceed memory budget";
+        return Result<ProposalResult>::ok(result);
+    }
 
     // Deterministic base seed from the authority envelope. The seed is a pure
     // function of the authoritative state and the proposer revision so the

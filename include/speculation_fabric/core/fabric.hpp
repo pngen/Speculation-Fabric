@@ -12,7 +12,8 @@
 // threads. The engine never invokes an executor, persistence layer, or
 // callback while holding an internal lock, and never recursively acquires a
 // lock it already holds. Callers must not invoke methods that re-enter the
-// engine while holding a reference obtained from a snapshot.
+// engine while holding a reference obtained from a snapshot. Calls of save()
+// follow each other, so an older state never replaces a newer one in the store.
 
 #pragma once
 
@@ -111,12 +112,16 @@ public:
 class SpeculationScheduler {
 public:
     SpeculationScheduler() = default;
-    explicit SpeculationScheduler(ProposalPolicy policy) : policy_(policy) {}
+    explicit SpeculationScheduler(ProposalPolicy policy) { set_policy(policy); }
 
-    void set_policy(ProposalPolicy p) { policy_ = p; }
+    void set_policy(ProposalPolicy p) {
+        policy_ = p;
+        adaptive_.set_window(p.adaptive_window == 0 ? 1u : p.adaptive_window);
+    }
     [[nodiscard]] const ProposalPolicy& policy() const noexcept { return policy_; }
 
     // Plans a proposal for a sequence state. Deterministic for the given input.
+    // The tighter limit of this policy and the request's own policy holds.
     ProposalPlan plan_proposal(const SpeculationRequest& req,
                                AuthGeneration auth_generation,
                                std::uint32_t available_depth_headroom,
@@ -125,6 +130,8 @@ public:
                                ProposalRationale& rationale) const;
 
     // Decides whether speculation should be attempted for a cycle.
+    // active_branches: branches the request's tenant has in flight.
+    // outstanding_speculative: cycles the request has in flight.
     BackpressureDecision check_backpressure(const SpeculationRequest& req,
                                             std::uint32_t active_branches,
                                             std::uint32_t outstanding_speculative,
@@ -162,7 +169,9 @@ public:
     SpeculationFabric(const SpeculationFabric&) = delete;
     SpeculationFabric& operator=(const SpeculationFabric&) = delete;
 
-    // Submits a request; returns its RequestId. Registration is idempotent.
+    // Submits a request. An id that is already registered is refused. A request
+    // that recover() brought back continues from its saved authoritative state,
+    // under a new attempt.
     Result<void> submit(const SpeculationRequest& req);
     // Cancels a request (idempotent); releases reservations and retires branches.
     Result<void> cancel(RequestId id, std::string why);
@@ -179,8 +188,17 @@ public:
     Result<std::vector<Proposal>> proposals(RequestId id) const;
     Result<std::vector<Branch>> branches(RequestId id) const;
 
-    CoordinatorEpoch epoch() const noexcept { return cfg_.epoch; }
-    void roll_epoch() noexcept { cfg_.epoch = CoordinatorEpoch{cfg_.epoch.get() + 1}; }
+    CoordinatorEpoch epoch() const noexcept;
+    // Starts a new epoch. Work dispatched under the previous one is stale and
+    // commits nothing.
+    void roll_epoch() noexcept;
+
+    // Writes the authoritative state of every running request to
+    // Config::persistence. Work in flight is not part of it.
+    Result<void> save();
+    // Reads the state that save() wrote, before the first submit(). The epoch
+    // moves past the saved one.
+    Result<void> recover();
 
     // Observability.
     Stats stats() const;

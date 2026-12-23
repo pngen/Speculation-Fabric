@@ -4,10 +4,21 @@
 
 #include "speculation_fabric/core/persistence.hpp"
 
-#include <fstream>
+#include <atomic>
 #include <cstdio>
-
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace speculation_fabric {
 
@@ -15,6 +26,55 @@ namespace {
 
 constexpr std::uint32_t kMaxRequests = 1000000;
 constexpr std::uint32_t kMaxTokensPerRequest = 1000000;
+
+// Writes the bytes to disk under a new name.
+bool write_file(const std::string& path, const std::string& bytes) {
+#ifdef _WIN32
+    std::FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "wb") != 0) return false;
+#else
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+#endif
+    bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && std::fflush(f) == 0;
+#ifdef _WIN32
+    ok = ok && _commit(_fileno(f)) == 0;
+#else
+    ok = ok && ::fsync(::fileno(f)) == 0;
+#endif
+    return std::fclose(f) == 0 && ok;
+}
+
+bool replace_file(const std::string& from, const std::string& to) {
+#ifdef _WIN32
+    // Another process may have the file open for a moment (a reader, a scanner).
+    for (int tries = 0;; ++tries) {
+        if (MoveFileExA(from.c_str(), to.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        const DWORD e = GetLastError();
+        if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION &&
+             e != ERROR_LOCK_VIOLATION) || tries >= 100) {
+            return false;
+        }
+        Sleep(20);
+    }
+#else
+    return std::rename(from.c_str(), to.c_str()) == 0;
+#endif
+}
+
+// A name no other writer of the same file uses, in this process or another.
+std::string temporary_name(const std::string& path) {
+    static std::atomic<unsigned> next{0};
+#ifdef _WIN32
+    const unsigned long process = GetCurrentProcessId();
+#else
+    const unsigned long process = static_cast<unsigned long>(::getpid());
+#endif
+    return path + "." + std::to_string(process) + "." + std::to_string(next++) + ".tmp";
+}
 
 // CRC-32 (IEEE) implementation for a checksum over the serialized payload.
 std::uint32_t crc32(const std::uint8_t* data, std::size_t len) {
@@ -198,14 +258,15 @@ Result<StateArchive> deserialize_archive(const std::vector<std::uint8_t>& blob) 
 }
 
 Result<void> FileStore::save(const std::string& blob) {
-    std::ofstream f(path_, std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) {
-        return Result<void>::err(ErrorCode::internal, "could not open " + path_ + " for write");
+    // The new state replaces the old one only when it is complete on disk.
+    const std::string next = temporary_name(path_);
+    if (!write_file(next, blob)) {
+        std::remove(next.c_str());
+        return Result<void>::err(ErrorCode::internal, "could not write " + next);
     }
-    f.write(blob.data(), static_cast<std::streamsize>(blob.size()));
-    f.flush();
-    if (!f.good()) {
-        return Result<void>::err(ErrorCode::internal, "short write to " + path_);
+    if (!replace_file(next, path_)) {
+        std::remove(next.c_str());
+        return Result<void>::err(ErrorCode::internal, "could not replace " + path_);
     }
     return Result<void>::ok();
 }
@@ -213,9 +274,17 @@ Result<void> FileStore::save(const std::string& blob) {
 Result<std::string> FileStore::load() {
     std::ifstream f(path_, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
-        return Result<std::string>::err(ErrorCode::not_found, "could not open " + path_ + " for read");
+        // Only a missing file means that nothing was saved yet.
+        std::error_code ec;
+        const bool missing =
+            std::filesystem::status(path_, ec).type() == std::filesystem::file_type::not_found;
+        return Result<std::string>::err(missing ? ErrorCode::not_found : ErrorCode::internal,
+                                        "could not open " + path_ + " for read");
     }
     const std::streamsize sz = f.tellg();
+    if (sz < 0) {
+        return Result<std::string>::err(ErrorCode::internal, "could not read " + path_);
+    }
     f.seekg(0, std::ios::beg);
     std::string data(static_cast<std::size_t>(sz), '\0');
     f.read(data.data(), sz);

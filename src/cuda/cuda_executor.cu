@@ -174,6 +174,15 @@ Result<ProposalResult> CudaProposerExecutor::propose(const ProposalInput& input)
         result.detail = "proposal depth exceeds CUDA bound";
         return Result<ProposalResult>::ok(result);
     }
+    // The budgets hold as in the CPU reference.
+    if ((input.compute_budget != 0 && input.depth > input.compute_budget) ||
+        (input.memory_budget != 0 && input.depth * 64ULL > input.memory_budget)) {
+        result.outcome = ProposalOutcome::RetryableFailure;
+        result.error = ErrorCode::budget_exceeded;
+        result.detail = "proposal would exceed its budget";
+        return Result<ProposalResult>::ok(result);
+    }
+    (void)cudaGetLastError();   // an earlier failure is not this one's
     if (cudaSetDevice(0) != cudaSuccess) {
         result.error = ErrorCode::incompatible_device;
         result.detail = "could not select CUDA device 0";
@@ -282,6 +291,7 @@ Result<AcceptanceResult> CudaVerifierExecutor::verify(const VerificationInput& i
         result.verifier_note = "vocabulary size incompatible";
         return Result<AcceptanceResult>::ok(result);
     }
+    (void)cudaGetLastError();   // an earlier failure is not this one's
     if (cudaSetDevice(0) != cudaSuccess) {
         result.outcome = AcceptanceOutcome::VerifierFailure;
         result.retryable = false;

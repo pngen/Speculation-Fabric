@@ -17,3 +17,14 @@ sf_add_test(test_adversarial test_adversarial.cpp)
 sf_add_test(test_concurrency test_concurrency.cpp)
 
 sf_add_test(test_recovery test_recovery.cpp)
+
+sf_add_test(test_regressions test_regressions.cpp)
+
+if(WIN32 AND SF_BUILD_CLI)
+    sf_add_test(test_tools test_tools.cpp)
+    add_dependencies(test_tools sf sf_worker sf_coordinator)
+    target_link_libraries(test_tools PRIVATE ws2_32)
+    target_compile_definitions(test_tools PRIVATE
+        SF_CLI="$<TARGET_FILE:sf>" SF_WORKER="$<TARGET_FILE:sf_worker>"
+        SF_COORDINATOR="$<TARGET_FILE:sf_coordinator>")
+endif()

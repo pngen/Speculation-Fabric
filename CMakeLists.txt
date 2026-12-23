@@ -44,9 +44,13 @@ set(CMAKE_PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/pdb")
 # ---------------------------------------------------------------------------
 set(SF_CUDA_ENABLED FALSE)
 if(SF_ENABLE_CUDA)
-    find_package(CUDAToolkit QUIET)
-    if(CUDAToolkit_FOUND)
+    # The compiler comes first: the toolkit found is then the compiler's own and
+    # not another version that is installed as well.
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
         enable_language(CUDA)
+        find_package(CUDAToolkit REQUIRED)
         set(SF_CUDA_ENABLED TRUE)
     else()
         message(WARNING "SF_ENABLE_CUDA is ON but CUDAToolkit was not found; building CPU-only.")

@@ -3,6 +3,7 @@
 // Copyright 2026 Summon Software Labs
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -21,11 +22,27 @@ inline bool init() {
 }
 inline void cleanup() { WSACleanup(); }
 
+// A port on the command line: a whole number from 1 to 65535.
+inline bool parse_port(const char* text, std::uint16_t& port) {
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(text, &end, 10);
+    if (*text < '0' || *text > '9' || *end != '\0' || v < 1 || v > 65535) return false;
+    port = static_cast<std::uint16_t>(v);
+    return true;
+}
+
+// Bounds every later send and receive on the socket.
+inline void set_timeouts(int fd, DWORD ms) {
+    setsockopt((SOCKET)fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+    setsockopt((SOCKET)fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+}
+
 inline int listen_port(std::uint16_t port, std::string& err) {
     SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) { err = "socket"; return -1; }
+    // One coordinator per port: with SO_REUSEADDR Windows gives it to a second.
     BOOL yes = TRUE;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&yes), sizeof(yes));
     sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
     if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) { err = "bind"; closesocket(s); return -1; }

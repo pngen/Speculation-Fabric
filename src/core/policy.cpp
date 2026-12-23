@@ -27,22 +27,22 @@ std::uint32_t AdaptiveDepth::choose_depth(const ProposalPolicy& policy,
         f = 0.30 + 0.30 * (r / 0.50);
     }
 
-    double depth = static_cast<double>(policy.max_depth) * f;
+    const std::uint32_t max_depth = std::max(1u, policy.max_depth);
+    double depth = static_cast<double>(max_depth) * f;
     // Memory headroom: if less than one token per depth slot is available,
     // scale down proportionally.
     if (available_memory_headroom != 0) {
         const double memory_ratio =
             std::min(1.0, static_cast<double>(available_memory_headroom) /
-                              (128.0 * static_cast<double>(policy.max_depth)));
+                              (128.0 * static_cast<double>(max_depth)));
         depth *= memory_ratio;
     }
     // Verifier saturation: reduce depth when the verifier is saturated.
     const double sat = std::clamp(verifier_saturation, 0.0, 1.0);
     depth *= (1.0 - 0.5 * sat);
 
-    const std::uint32_t d = static_cast<std::uint32_t>(std::llround(depth));
     return static_cast<std::uint32_t>(
-        std::clamp(static_cast<int>(d), 1, static_cast<int>(policy.max_depth)));
+        std::clamp<long long>(std::llround(depth), 1, max_depth));
 }
 
 double AdaptiveDepth::average_ratio() const {

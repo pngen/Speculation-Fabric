@@ -36,6 +36,16 @@ constexpr std::uint32_t kAccPartial = 1;
 constexpr std::uint32_t kAccReject = 2;
 constexpr std::uint32_t kAccFailure = 3;
 
+// A message holds 64 u32 fields: a verification carries its 3 header fields
+// and the candidate.
+constexpr std::uint32_t kMaxDepth = 61;
+constexpr std::uint32_t kMaxBranches = 64;
+
+// Whether a message has at least the fields its reader uses.
+inline bool holds(const Message& m, std::size_t u64s, std::size_t u32s) {
+    return m.u64_fields.size() >= u64s && m.u32_fields.size() >= u32s;
+}
+
 // ProposalDispatch u64 indices.
 enum : std::size_t {
     PD_REQUEST = 0, PD_SEQUENCE = 1, PD_ATTEMPT = 2, PD_EPOCH = 3,

@@ -6,6 +6,7 @@
 // announces its role, and serves proposal/verification work using the CPU
 // executors.
 
+#include <chrono>
 #include <cstdio>
 #include <process.h>
 #include <cstdlib>
@@ -27,8 +28,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::string host = argv[1];
-    const std::uint16_t port = (std::uint16_t)std::atoi(argv[2]);
+    std::uint16_t port = 0;
+    if (!sfsock::parse_port(argv[2], port)) { std::printf("worker: bad port %s\n", argv[2]); return 1; }
     const std::string role = argv[3];
+    if (role != "proposer" && role != "verifier") { std::printf("worker: unknown role %s\n", argv[3]); return 1; }
     sfsock::init();
 
     std::string err;
@@ -37,7 +40,10 @@ int main(int argc, char** argv) {
 
     d::Message hello;
     hello.type = d::Msg::Hello;
-    const std::uint64_t boot_id = (std::uint64_t)_getpid();
+    // The start time makes the id new for a process that gets a used process id.
+    const std::uint64_t boot_id =
+        ((std::uint64_t)std::chrono::system_clock::now().time_since_epoch().count() << 16) ^
+        (std::uint64_t)_getpid();
     hello.u64_fields = {boot_id};
     hello.u32_fields = {role == "proposer" ? d::kRoleProposer : d::kRoleVerifier};
     auto enc = d::encode(hello);
@@ -50,6 +56,7 @@ int main(int argc, char** argv) {
         auto m = msg.value();
         if (m.type == d::Msg::Shutdown) break;
         if (m.type == d::Msg::ProposalDispatch) {
+            if (!d::holds(m, d::PD_PROPOGEN + 1, d::PD_BRANCHCOUNT + 1)) break;
             CpuProposerConfig pc;
             pc.aligned_tokens = m.u32_fields[d::PD_ALIGNED];
             CpuProposerExecutor prop(pc);
@@ -91,8 +98,10 @@ int main(int argc, char** argv) {
                 for (std::uint32_t i = 0; i < in.depth; ++i) out.u32_fields.push_back(0);
             }
             auto oe = d::encode(out);
-            sfsock::send_frame(fd, oe.value());
+            if (oe.is_error() || !sfsock::send_frame(fd, oe.value())) break;
         } else if (m.type == d::Msg::VerificationDispatch) {
+            if (!d::holds(m, d::VD_PROPOSER_BOOT + 1, d::VD_TOKENS) ||
+                m.u32_fields.size() - d::VD_TOKENS < m.u32_fields[d::VD_LEN]) break;
             CpuVerifierExecutor ver;
             VerificationInput v;
             v.authoritative_state.id = StateId{m.u64_fields[d::VD_STATE_ID]};
@@ -129,7 +138,7 @@ int main(int argc, char** argv) {
             out.u32_fields = {code, r.has_value() ? r.value().accepted_prefix : 0,
                               len, r.has_value() ? r.value().first_rejection_index : len};
             auto oe = d::encode(out);
-            sfsock::send_frame(fd, oe.value());
+            if (oe.is_error() || !sfsock::send_frame(fd, oe.value())) break;
         }
     }
     sfsock::cleanup();
